@@ -30,7 +30,7 @@ Vagrant.configure("2") do |config|
   }
 
   GATEWAY = "192.168.50.1"
-  DNS     = "8.8.8.8"
+  DNS     = "1.1.1.1"   # 8.8.8.8 UDP/53 was unreachable on the host network
 
   NODES.each do |name, ip|
     config.vm.define name do |node|
@@ -87,13 +87,17 @@ network:
         - to: default
           via: #{GATEWAY}
       nameservers:
-        addresses: [#{DNS}, 8.8.4.4]
+        addresses: [#{DNS}, 4.2.2.1, 8.8.4.4]
 YAML
 
         # Remove any DHCP config that conflicts
         rm -f /etc/netplan/00-installer-config.yaml 2>/dev/null || true
         rm -f /etc/netplan/50-cloud-init.yaml 2>/dev/null || true
         rm -f /etc/netplan/50-vagrant.yaml 2>/dev/null || true
+        # generic/ubuntu2204 ships 01-netcfg.yaml (dhcp4: true + its own DNS list).
+        # It sorts AFTER 01-cka-static.yaml, so netplan merges it on top and its
+        # dhcp4/nameservers fight our static config. Remove it.
+        rm -f /etc/netplan/01-netcfg.yaml 2>/dev/null || true
 
         # Regenerate backend config, then prefer `netplan try` — it auto-reverts
         # if the new config kills connectivity (which would be unrecoverable
@@ -106,7 +110,20 @@ YAML
         else
           netplan apply
         fi
-        echo "[OK] Static IP #{ip} applied on $IFACE"
+        # DNS hardening: some networks drop outbound UDP/53 to 8.8.8.8, and
+        # systemd-resolved with DNSSEC on then fails every lookup with
+        # "DNSSEC validation failed: missing-key". Turn DNSSEC off for the lab.
+        mkdir -p /etc/systemd/resolved.conf.d
+        printf '[Resolve]\nDNSSEC=no\n' > /etc/systemd/resolved.conf.d/cka-lab.conf
+        systemctl restart systemd-resolved
+
+        # Fail fast here (clear message) rather than 2 minutes into apt retries.
+        for i in 1 2 3 4 5 6; do
+          getent hosts pkgs.k8s.io >/dev/null && break
+          [ "$i" -eq 6 ] && { echo "[ERROR] DNS cannot resolve pkgs.k8s.io" >&2; exit 1; }
+          sleep 5
+        done
+        echo "[OK] Static IP #{ip} applied on $IFACE (DNS verified)"
       NETPLAN
 
       # --- /etc/hosts so nodes can resolve each other ---
@@ -209,7 +226,13 @@ net.bridge.bridge-nf-call-iptables  = 1
 net.bridge.bridge-nf-call-ip6tables = 1
 net.ipv4.ip_forward                 = 1
 EOF
-        sysctl --system >> "$LOG" 2>&1
+        # Apply ONLY our file, not `sysctl --system`. generic/ubuntu2204 ships
+        # net.ipv6.conf.all.disable_ipv6 = 1 in /etc/sysctl.d; --system re-applies
+        # it mid-provision, which strips eth0's IPv6 link-local address -- the
+        # address Vagrant's SSH session is riding on during a first provision
+        # (before the static IPv4 exists). Result was "SSH connection was
+        # unexpectedly closed" on every fresh node. Boot applies all files anyway.
+        sysctl -p /etc/sysctl.d/k8s.conf >> "$LOG" 2>&1
         log "    sysctl applied"
 
         # --- 4. Install containerd ---

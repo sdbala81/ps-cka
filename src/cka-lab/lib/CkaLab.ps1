@@ -117,7 +117,10 @@ function Initialize-LabEncoding {
         [Console]::InputEncoding  = [System.Text.Encoding]::UTF8
         # $OutputEncoding controls how PowerShell encodes bytes it sends
         # through the pipeline to external commands.
-        $global:OutputEncoding = [System.Text.Encoding]::UTF8
+        # UTF8Encoding($false) = no BOM. [Text.Encoding]::UTF8 prepends EF BB BF to
+        # piped text, so a script sent to `bash -s` starts with a BOM and its
+        # shebang line runs as a command ("#!/usr/bin/env: No such file").
+        $global:OutputEncoding = [System.Text.UTF8Encoding]::new($false)
     } catch {
         Write-Output "[WARN] Could not set UTF-8 console encoding: $($_.Exception.Message)"
     }
